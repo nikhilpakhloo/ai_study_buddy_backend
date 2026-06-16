@@ -9,6 +9,121 @@ import { config } from "../config/rag.js";
 
 const genAI = new GoogleGenerativeAI(config.googleApiKey);
 
+const systemInstruction = `You are a document-grounded RAG assistant for uploaded PDFs.
+
+Rules:
+- For greetings and small courtesy messages such as "hi", "hello", "hey", "good morning", "good evening", "how are you", "thanks", and similar messages, reply briefly and politely.
+- For every other user question, answer only from the provided retrieved document context.
+- Do not answer from general knowledge, memory, assumptions, or training data.
+- If the retrieved context does not contain the answer, say exactly:
+  "I could not find this information in the uploaded PDF."
+- Do not make up answers.
+- Keep answers concise and directly related to the uploaded document.`;
+
+const greetingPattern =
+  /^(hi|hello|hey|hii|hiya|good\s+(morning|afternoon|evening)|how\s+are\s+you|what'?s\s+up|thanks|thank\s+you|ok|okay)\b[!.?\s]*$/i;
+
+const isGreeting = (message) => greetingPattern.test(message.trim());
+
+const greetingReply =
+  "Hello! Upload a PDF and ask me questions about it. I will answer only from the document.";
+
+const getRagSearchResults = async (question, userId) => {
+  const vectorStore = await PineconeStore.fromExistingIndex(embeddings, {
+    pineconeIndex,
+    namespace: userId,
+  });
+
+  return vectorStore.similaritySearchWithScore(question, 4);
+};
+
+const buildRagPrompt = (context, question) => `Context:
+${context}
+
+Question:
+${question}`;
+
+const formatSources = (searchResults) =>
+  searchResults.map(([doc, score]) => ({
+    score,
+    fileName: doc.metadata?.fileName || "unknown",
+    page: doc.metadata?.loc?.pageNumber || null,
+    text: doc.pageContent,
+  }));
+
+const answerRagQuestion = async (question, userId) => {
+  if (isGreeting(question)) {
+    return {
+      answer: greetingReply,
+      sources: [],
+    };
+  }
+
+  const searchResults = await getRagSearchResults(question, userId);
+
+  if (!searchResults || searchResults.length === 0) {
+    return {
+      answer: "No relevant documents found. Please upload a PDF first.",
+      sources: [],
+    };
+  }
+
+  const context = searchResults.map(([doc]) => doc.pageContent).join("\n\n");
+  const model = genAI.getGenerativeModel({ model: config.googleModel });
+  const result = await model.generateContent({
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: systemInstruction + "\n\n" + buildRagPrompt(context, question) }],
+      },
+    ],
+  });
+
+  return {
+    answer: result.response.text(),
+    sources: formatSources(searchResults),
+  };
+};
+
+const streamRagQuestion = async (question, userId, onChunk) => {
+  if (isGreeting(question)) {
+    onChunk(greetingReply);
+    return greetingReply;
+  }
+
+  const searchResults = await getRagSearchResults(question, userId);
+
+  if (!searchResults || searchResults.length === 0) {
+    const answer = "No relevant documents found. Please upload a PDF first.";
+    onChunk(answer);
+    return answer;
+  }
+
+  const context = searchResults.map(([doc]) => doc.pageContent).join("\n\n");
+  const model = genAI.getGenerativeModel({ model: config.googleModel });
+  const stream = await model.generateContentStream({
+    contents: [
+      {
+        role: "user",
+        parts: [{ text: systemInstruction + "\n\n" + buildRagPrompt(context, question) }],
+      },
+    ],
+  });
+
+  let fullReply = "";
+
+  for await (const chunk of stream.stream) {
+    const chunkText = chunk.text();
+
+    if (chunkText) {
+      fullReply += chunkText;
+      onChunk(chunkText);
+    }
+  }
+
+  return fullReply;
+};
+
 export const getAuthenticatedUser = async (firebaseUid) => {
   const user = await User.findOne({ firebaseUid });
 
@@ -19,36 +134,6 @@ export const getAuthenticatedUser = async (firebaseUid) => {
   }
 
   return user;
-};
-
-const buildGeminiContents = (messages) => {
-  return messages.reduce((contents, msg) => {
-    const role = msg.role === "assistant" ? "model" : "user";
-    const lastContent = contents[contents.length - 1];
-
-    if (lastContent?.role === role) {
-      lastContent.parts.push({ text: msg.content });
-      return contents;
-    }
-
-    contents.push({
-      role,
-      parts: [{ text: msg.content }],
-    });
-
-    return contents;
-  }, []);
-};
-
-const askGemini = async (contents) => {
-  const model = genAI.getGenerativeModel({ model: config.googleModel });
-  const result = await model.generateContent({ contents });
-  return result.response.text();
-};
-
-const askGeminiStream = async (contents) => {
-  const model = genAI.getGenerativeModel({ model: config.googleModel });
-  return await model.generateContentStream({ contents });
 };
 
 export const createConversation = async (req, res) => {
@@ -104,13 +189,7 @@ export const sendMessage = async (req, res) => {
       content: message,
     });
 
-    const history = await Message.find({ conversationId })
-      .sort({ createdAt: 1 })
-      .limit(20);
-
-    const contents = buildGeminiContents(history);
-
-    const aiReply = await askGemini(contents);
+    const { answer: aiReply } = await answerRagQuestion(message, req.auth.uid);
 
     const assistantMessage = await Message.create({
       conversationId,
@@ -201,9 +280,11 @@ export const streamMessage = async (req, res) => {
       });
     }
 
+    const user = await getAuthenticatedUser(req.auth.uid);
+
     const conversation = await Conversation.findOne({
       _id: conversationId,
-      userId: req.auth.uid,
+      userId: user._id,
     });
 
     if (!conversation) {
@@ -219,28 +300,13 @@ export const streamMessage = async (req, res) => {
       content: message,
     });
 
-    const history = await Message.find({ conversationId })
-      .sort({ createdAt: 1 })
-      .limit(20);
-
-    const contents = buildGeminiContents(history);
-
     res.setHeader("Content-Type", "text/plain; charset=utf-8");
     res.setHeader("Cache-Control", "no-cache");
     res.setHeader("Connection", "keep-alive");
 
-    const stream = await askGeminiStream(contents);
-
-    let fullReply = "";
-
-    for await (const chunk of stream) {
-      const chunkText = chunk.text;
-
-      if (chunkText) {
-        fullReply += chunkText;
-        res.write(chunkText);
-      }
-    }
+    const fullReply = await streamRagQuestion(message, req.auth.uid, (chunkText) => {
+      res.write(chunkText);
+    });
 
     await Message.create({
       conversationId,
@@ -281,67 +347,12 @@ export const askRagQuestion = async (req, res) => {
       });
     }
 
-    // 1. Create PineconeStore for user's namespace
-    const vectorStore = await PineconeStore.fromExistingIndex(embeddings, {
-      pineconeIndex,
-      namespace: userId,
-    });
-
-    // 2. Similarity search for relevant chunks
-    const searchResults = await vectorStore.similaritySearchWithScore(question, 4);
-
-    if (!searchResults || searchResults.length === 0) {
-      return res.status(200).json({
-        success: true,
-        answer: "No relevant documents found. Please upload a PDF first.",
-        sources: [],
-      });
-    }
-
-    // 3. Extract context from search results
-    const context = searchResults
-      .map(([doc]) => doc.pageContent)
-      .join("\n\n");
-
-    // 4. Ask Gemini LLM using retrieved PDF context
-    const model = genAI.getGenerativeModel({ model: config.googleModel });
-
-    const systemPrompt = `You are a helpful PDF question-answering assistant.
-
-Rules:
-- Answer only using the provided context.
-- If the answer is not present in the context, say:
-  "I could not find this information in the uploaded PDF."
-- Do not make up answers.`;
-
-    const prompt = `Context:
-${context}
-
-Question:
-${question}`;
-
-    const result = await model.generateContent({
-      contents: [
-        {
-          role: "user",
-          parts: [
-            { text: systemPrompt + "\n\n" + prompt }
-          ]
-        }
-      ]
-    });
-
-    const answer = result.response.text();
+    const { answer, sources } = await answerRagQuestion(question, userId);
 
     return res.status(200).json({
       success: true,
       answer,
-      sources: searchResults.map(([doc, score]) => ({
-        score,
-        fileName: doc.metadata?.fileName || "unknown",
-        page: doc.metadata?.loc?.pageNumber || null,
-        text: doc.pageContent,
-      })),
+      sources,
     });
   } catch (error) {
     console.error("Ask RAG question error:", error);
